@@ -1,0 +1,873 @@
+---
+title: "Code Through Project - Atlanta Land Values"
+author: "Brendan McCarthy"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    theme: flatly
+    code_folding: show
+    df_print: paged
+  word_document:
+    toc: true
+    toc_depth: '3'
+  pdf_document:
+    toc: true
+    toc_depth: '3'
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 9,
+  fig.height = 5.5
+)
+
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(DescTools)
+library(ggplot2)
+library(broom)
+library(fixest)
+library(knitr)
+library(scales)
+library(tinytex)
+library(car)
+library(kableExtra)
+```
+
+This paper discusses how characteristics of a neighborhood's socioeconomic condition, urban density, and composition in land use affect land value, improvement value, and total property value, including the Ginis of these values, in Atlanta. I preprocessed data in ArcGIS in preparation for data importation into R. To prepare my GIS spatial data for import into R, I identified each parcel in Fulton and DeKalb County by its associated Census Tract FIPS number and exported all my data as .xls or .xlsx. 
+
+This paper documents a transparent, standardized process that prepares the taxable private parcel records, verifies that polygon areas have been successfully converted to square feet from WGS84 format, identifies land-use codes relevant to condominiums, and aggregates parcel medians, per-square-foot values, and Gini coefficient levels at a census tract level. 
+
+Finally, the analysis uses multivariable linear regression, partial F-test screening, and partial-residual plots to determine the critical structural drivers of value and inequality across census tracts in Atlanta, after identifying and pruning variables that were found to be highly multicollinear.
+
+# 1. Data Loading, Standardization & Cleaning Audit
+
+## 1.a. Helper Functions
+
+### Converting Square Degrees to Square Feet
+
+Because of how the data is formatted, most of the areas in the parcels and tracts are in WGS84 square degrees. However, some of the variables require square feet as the standard of area for land. The following shows the process of conversion.
+
+1.  Definitions and Constants using the quoted formulas from [GIS StackExchange](https://gis.stackexchange.com/questions/142326/calculating-longitude-length-in-miles)
+
+    - Defining Ellipsoid Constants Semi-major axis ($a$): $6,378,137.0\text{ m}$
+    - Inverse flattening ($1/f$): $298.257223563$
+    - Flattening ($f$): $1 / 298.257223563 = 0.0033528106647474805$
+    - First eccentricity squared ($e^2$): $2f - f^2 = 0.0066943799901413165$
+    - Meridian Radius of Curvature $M = \frac{a(1 - e^2)}{(1 - e^2 \sin^2 \phi)^{3/2}}$
+    - Radius of Curvature of the Parallel: $R = \frac{a \cos \phi}{(1 - e^2 \sin^2 \phi)^{1/2}}$
+    - Linear length of 1° latitude: $L_{\text{lat}} = M \cdot \frac{\pi}{180}$
+    - Linear length of 1° longitude: $L_{\text{lon}} = R \cdot \frac{\pi}{180}$
+    - $a$ to $a_{\text{ft}}$:$\left(\frac{a}{0.3048}\right)^2 = a^2 \times \frac{1}{0.3048^2} = a^2 \times 10.763910416709722$
+
+2.  Evaluation at Atlanta Latitude ($\phi$): $33.7489954^\circ = 0.5890310906808926\text{ radians}$
+
+3.  Linear Length of 1° Latitude (Meridian) Derivation of Closed-Form Formula for SqFt / SqDeg. Multiply the linear length of 1° latitude by the linear length of 1° longitude. $$\text{Area} = L_{\text{lat}} \cdot L_{\text{lon}}$$
+
+4.  Convert the constant $a$ from meters to international feet using the exact international foot definition from [NIST: U.S. Survey Foot](https://www.nist.gov/pml/us-surveyfoot) ("equal to 0.3048 meter exactly") $$\text{Area}_{\text{ft}} = L_{\text{lat}} \cdot \frac{sqft_{\text{lat}}}{sqdeg_{\text{lat}}} \cdot L_{\text{lon}} \cdot \frac{sqft_{\text{lon}}}{sqdeg_{\text{lon}}} = \left(M \cdot \frac{\pi}{180}\right) \cdot \left(R \cdot \frac{\pi}{180}\right) \cdot \left(\frac{sqft_{\text{lat}}}{sqdeg_{\text{lat}}}\right)^2 $$
+
+$$\text{Area}_{\text{ft}} = \left(M \cdot \frac{\pi}{180}\right) \cdot \left(R \cdot \frac{\pi}{180}\right) \cdot \left(\frac{1}{0.3048}\right)^2= \left(M \cdot \frac{\pi}{180}\right) \cdot \left(R \cdot \frac{\pi}{180}\right) \cdot 10.7639104167 = L_{\text{lat}} \cdot L_{\text{lon}} \cdot 10.7639104167 $$
+
+$$L_{\text{lat}} = M \cdot \frac{\pi}{180} = \frac{a(1 - e^2)}{(1 - e^2 \sin^2 \phi)^{3/2}} \cdot \frac{\pi}{180}$$ $$L_{\text{lon}} = R \cdot \frac{\pi}{180} = \frac{a \cos \phi}{(1 - e^2 \sin^2 \phi)^{1/2}}\cdot \frac{\pi}{180}$$
+
+### Urls and Extracting Excel Data
+
+All the prepared data was uploaded to a [public repository](https://github.com/brendantmccarthy/data-for-code-through-2026) on GitHub. The function `read_excel_url` created pull this data posted on GitHub and convert it from .xls to an usable attribute table. Due to the file size of fultonatlparcels.xlsx being over GitHub's 25 Mb limit, this file had to be compressed to be uploaded, so the function `read_zip_excel_url` extracts the file and then converts the .xlsx file into a usable attribute table.
+
+```{r helpers}
+# Exact WGS84 conversion from square decimal degrees to square feet
+wgs84_sqft_per_sqdeg <- function(lat_deg = 33.75) # Atlanta's approximate centroid latitude (33.75 deg N). 
+  { 
+  lat_phi <- lat_deg * pi / 180 # Produces phi value from centriod latitude
+  a <- 6378137.0 # Equatorial radius of the Earth in meters
+  e2 <- 0.00669437999014 # First eccentricity squared
+  m_lat <- (pi / 180) * a * (1 - e2) / (1 - e2 * sin(lat_phi)^2)^(3 / 2) # Distance in meters corresponding to 1 degree of latitude at longitude phi
+  m_lon <- (pi / 180) * a * cos(lat_phi) / sqrt(1 - e2 * sin(lat_phi)^2) # Distance in meters corresponding to 1 degree of longitude at latitude phi
+  m_lat * m_lon * 10.7639104167 # Conversion from square meters to feet
+}
+
+SQFT_PER_SQDEG <- wgs84_sqft_per_sqdeg(33.75) # Square degrees to square feet conversion factor
+
+# Helper to download .xls file from url for read_excel()
+read_excel_url <- function(url) {
+  tmp <- tempfile(fileext = ".xls")
+  download.file(url, destfile = tmp, mode = "wb", quiet = TRUE)
+  read_excel(tmp)
+}
+
+# Helper to download a .zip archive and read the Excel file inside it
+read_zip_excel_url <- function(url) {
+  tmp_zip <- tempfile(fileext = ".zip")
+  download.file(url, destfile = tmp_zip, mode = "wb", quiet = TRUE)
+  
+  zip_contents <- unzip(tmp_zip, list = TRUE)$Name
+  excel_file <- zip_contents[grepl("\\.xlsx?$", zip_contents, ignore.case = TRUE)][1]
+  
+  if (is.na(excel_file)) {
+    stop("No Excel file found inside zip archive. Contents: ", paste(zip_contents, collapse = ", "))
+  }
+  
+  extracted_path <- unzip(tmp_zip, files = excel_file, exdir = tempdir())
+  read_excel(extracted_path)
+}
+
+# Shared kableExtra styling helper so table formatting isn't repeated in every chunk
+style_tbl <- function(tbl, scroll_height = NULL) {
+  out <- kable_styling(
+    tbl,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+    full_width = FALSE,
+    position = "center"
+  )
+  if (!is.null(scroll_height)) {
+    out <- scroll_box(out, width = "100%", height = scroll_height)
+  }
+  out
+}
+```
+
+## 1.b. Load Raw Data
+All the raw data straight from ArcGIS was posted to a GitHub repository. The url helper functions will be applied to download and extract all the files necessary to look into the data. 
+
+```{r load-data}
+base_url <- "https://github.com/brendantmccarthy/data-for-code-through-2026/raw/refs/heads/main/"
+
+# Load directly from GitHub
+dekalb_raw <- read_excel_url(file.path(base_url, URLencode("DeKalb Atlanta Parcel Data.xls")))
+census_raw <- read_excel_url(file.path(base_url, URLencode("Census Tract Atlanta.xls")))
+fulton_raw <- read_zip_excel_url(file.path(base_url, "fultonatlparcels.zip"))
+names(fulton_raw) <- gsub(",", ".", names(fulton_raw), fixed = TRUE) # Note: This project initially used fultonatlparcels.csv, and had periods in the names. To save myself time, the periods will substitute commas, so the same code can be used.
+```
+
+## 1.c. Verifying Units of Area
+
+In order to insure that `SQFT_PER_SQDEG` is an accurate converter, the median ratios of the area in square feet divided by square degrees of both raw parcel county databases will be compared with this converter.
+
+```{r Verify units}
+# Verify WGS84 analytical conversion against DeKalb StatedArea (sq ft) & Fulton LandAcres
+dk_ratio <- dekalb_raw %>%
+  filter(StatedAreaUnit %in% c("Square Foot", "Square Foot US"), StatedArea > 100, Shape_Area > 0) %>% # Filters only a subset of parcels that have a square footage over 100 sq ft and is positive.
+  summarise(median_ratio = median(StatedArea / Shape_Area, na.rm = TRUE)) %>% # Divides stated area in square feet by the polygon area in square degrees, excluding NA results, and takes the median of this list of ratios, producing 1 by 1 tibble
+  pull(median_ratio) # Pulls single number from the 1 by 1 tibble 
+
+# This does the same but for the Fulton data.
+fu_ratio <- fulton_raw %>%
+  filter(LandAcres.N.19.11 > 0.05, Shape_Area.N.19.11 > 0) %>% 
+  summarise(median_ratio = median((LandAcres.N.19.11 * 43560) / Shape_Area.N.19.11, na.rm = TRUE)) %>%
+  pull(median_ratio)
+
+tibble( # Creates table
+  Method = c("WGS84 Analytical (33.75°N)", "DeKalb Empirical Median (StatedArea / Shape_Area)", "Fulton Empirical Median (LandAcres*43560 / Shape_Area)"), # Labels for values
+  `Sq Ft per Sq Degree` = comma(c(SQFT_PER_SQDEG, dk_ratio, fu_ratio), accuracy = 1) # Values
+) %>% kable(caption = "Verification of Shape_Area Coordinate Units (Square Decimal Degrees)") # Closes table and labels it
+```
+
+
+
+## 1.d. Data Standardization
+
+The Fulton and DeKalb county data use different names for different variables. For example for Fulton county the variable for land values is `LandAppr.N.19.11`, but the DeKalb variable is `LAND_VALUE`. This makes it harder to do a city wide analysis, so each variable will be standardized, making a merge far easier.
+
+Additionally, square footage will be calculated for both databases primarily based on stated values given by the government agency and with a back up based on polygon dimensions.
+
+```{r standardization}
+fu_std <- fulton_raw %>% # Creates new tibble 
+  transmute( # Selects columns and changes themm, excluding other columns in the raw date
+    county = "Fulton", # Labels all the parcels in Fulton county with their county
+    ParcelID = trimws(as.character(ParcelID.C.254)), 
+    TractID = ifelse(is.na(TractID.C.11), # If parcel value is missing
+                     NA_character_, # Give value of NA_character_
+                     sprintf("%.0f", # Else, make sure there are no decimal places in the value
+                             TractID.C.11)),
+    ClassCode = trimws(as.character(ClassCode.C.254)), # Takes raw value, changes it to a character (string), and trims all spaces in values, assigning it to a standardized value 
+    LUCode = trimws(as.character(LUCode.C.254)), 
+    TotAssess = as.numeric(TotAssess.N.19.11), # Takes raw value, changes it to a number, and trims all spaces in values, assigning it to a standardized value
+
+    TotAppr = as.numeric(TotAppr.N.19.11), #Takes raw value, changes it to a number, and trims all spaces in values, assigning it to a standardized value
+    LandAppr = as.numeric(LandAppr.N.19.11), 
+    ImprAppr = as.numeric(ImprAppr.N.19.11), 
+    LandAcres = as.numeric(LandAcres.N.19.11), 
+    Shape_Area_deg2 = as.numeric(Shape_Area.N.19.11), 
+    sqft_shape = Shape_Area_deg2 * SQFT_PER_SQDEG, # Creates column of square footage conversions from square degrees
+    area_source = ifelse(!is.na(LandAcres) & LandAcres > 0, # If the acreage of the parcel is not missing and is greater than 0
+                         "LandAcres", # The area source is LandAcres
+                         "Shape_Area_fallback"), # Else, the area source will use the Shape Area as a fallback
+    square_feet = ifelse(!is.na(LandAcres) & LandAcres > 0, # If the acreage of the parcel is not missing and is greater than 0
+                         LandAcres * 43560, # The square footage is converted from LandAcres, acres to sq ft
+                         sqft_shape) # Else, use the square feet conversion from square degrees
+  )
+
+dk_dedup <- dekalb_raw %>%
+  distinct(ParcelID, .keep_all = TRUE) # Removes all duplicate parcels
+
+# Applies process for Fulton standardized values to DeKalb
+dk_std <- dk_dedup %>% 
+  transmute(
+    county = "DeKalb", 
+    ParcelID = trimws(as.character(ParcelID)),
+    TractID = trimws(as.character(TractID)),
+    ClassCode = trimws(as.character(PROPERTY_CLASS)),
+    LUCode = trimws(as.character(LANDUSECODE)),
+    TotAssess = as.numeric(ASSESSED_VALUE),
+    TotAppr = as.numeric(APPRAISED_VALUE),
+    LandAppr = as.numeric(LAND_VALUE),
+    ImprAppr = as.numeric(BLDG_VALUE),
+    LandAcres = NA_real_,
+    Shape_Area_deg2 = as.numeric(Shape_Area),
+    sqft_shape = Shape_Area_deg2 * SQFT_PER_SQDEG,
+    area_source = "Shape_Area",
+    square_feet = sqft_shape
+  )
+
+parcels_combined <- bind_rows(fu_std, dk_std) # Combines the standardized databases
+```
+
+## 1.e. Determining Condo Codes
+
+There is currently no online accessible data to cross reference what is or isn't a condo. However, other means can be used to identify these class codes. Instead of stacking polygons, Fulton and DeKalb County use a ~100 sq ft polygon, and generally the ratio between the stated area of the parcel and its placeholder polygon is ~10. This system isn't perfect to be used to determine what is a condo and what isn't. However, a count or the median of this ratio can be used to determine which Land Use Code is used for condos. 
+
+There are a few filters in place to keep the condo code classification accurate. At least 50% of the parcels under the land use code must be dummy parcels, there should be a large enough set of parcels under the code (n > 30), and the average ratio of ~10 sq ft to 1 dummy sq feet must be there.
+
+```{r find-condo-lucodes}
+condo_check <- parcels_combined %>%
+  filter(TotAppr > 0) %>%
+  group_by(LUCode) %>%
+  summarise(
+    n_total = n(),
+    n_dummy  = sum(sqft_shape <= 110,
+                   na.rm = TRUE),
+    dummy_ratio = round(n_dummy / n_total, 3),
+    med_sqft_shape = round(
+      median(
+        sqft_shape[sqft_shape <= 110],
+      na.rm = TRUE),
+      1),
+    med_square_feet = round(median(
+      square_feet[sqft_shape <= 110],
+      na.rm = TRUE),
+      1),
+    med_ratio = round(median(
+      (square_feet / sqft_shape)[sqft_shape <= 110],
+      na.rm = TRUE),
+      1),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(dummy_ratio), desc(n_dummy))
+
+condo_check_ratio <- condo_check %>%
+  filter(n_total > 30, dummy_ratio >= 0.5, med_ratio >= 10)
+
+kable(condo_check_ratio,
+      format.args = list(big.mark = ","),
+      caption = "Condo Land-Use Codes Identified")
+
+condo_codes <- condo_check_ratio %>%
+  pull(LUCode)
+```
+
+## 1.f. Cleaning Data
+
+This section is for cleaning the data to remove invalid [Tract IDs](https://www.geocod.io/complete-guide-to-fips-codes), missing appraisals, negative appraisals, non-taxable parcels, and dummy polygons. This makes these variables easier and more accurate to measure.
+
+```{r cleaning}
+# Step-by-step transparent filtering
+s0 <- nrow(fulton_raw) + nrow(dekalb_raw) # Combines count of rows in both databases
+s1 <- nrow(parcels_combined) # Count of rows in prepared data 
+p_tract <- parcels_combined %>% # Data with invalid Tract IDs filtered out
+  filter(!is.na(TractID), # No missing Tract ID
+         nchar(TractID) == 11) # Must follow FIPS Tract ID 11 character standard
+p_non_na <- p_tract %>% # Data with missing appraisals filtered out
+  filter(!is.na(TotAppr), 
+         !is.na(LandAppr),
+         !is.na(ImprAppr)) 
+p_non_neg <- p_non_na %>% # Data with negative appraisals filtered out
+  filter(LandAppr >= 0, 
+         ImprAppr >= 0,
+         TotAppr >= 0) 
+p_taxable <- p_non_neg %>% 
+  filter(!grepl("^[EU]", 
+                ClassCode)) # Finds class code that starts with E (exempt) or U (utility) and excludes it from data
+p_pos_val <- p_taxable %>% # Data with land value (and subsequently total property value) over 0
+  filter(LandAppr > 0, # Land appraisal must be over 0
+         TotAppr > 0) # Total appraisal must be over 0
+parcels_clean <- p_pos_val %>%
+  filter(!is.na(square_feet), # No missing square footage
+         square_feet > 100) # Square feet must be over 100
+cleaning_tbl <- tibble(
+  Step = c(
+    "1. Raw Data",
+    "2. Removal of Duplicates in DeKalb Data",
+    "3. Require valid 11-digit TractID",
+    "4. Removal of NA appraisal values",
+    "5. Removal of negative appraisal values (e.g. ImprAppr < 0)",
+    "6. Exclude Tax-Exempt and Utility parcels",
+    "7. Require Positive Land and Total Appraisal Values",
+    "8. Remove Dummy Polygons"
+  ),
+  Remaining = c(s0, # Parcel count of each step
+                s1, 
+                nrow(p_tract), 
+                nrow(p_non_na),
+                nrow(p_non_neg),
+                nrow(p_taxable),
+                nrow(p_pos_val),
+                nrow(parcels_clean)),
+  Removed = c(0, # Difference of before the step is applied and after the step is applied
+              s0 - s1,
+              s1 - nrow(p_tract),
+              nrow(p_tract) - nrow(p_non_na),
+              nrow(p_non_na) - nrow(p_non_neg),
+              nrow(p_non_neg) - nrow(p_taxable),
+              nrow(p_taxable) - nrow(p_pos_val),
+              nrow(p_pos_val) - nrow(parcels_clean))
+)
+
+kable(cleaning_tbl, format.args = list(big.mark = ","),
+      caption = "Step-by-Step Data Cleaning to Get Taxable Private Land") # Creates table of step by step process
+```
+
+# 2. Creating Variables
+
+## 2.a. Condo Identification, Property Groups, and Value per Sq Ft
+
+Now, the condo class codes can be applied to the data to label when a parcel is a condo. This can be used to measure the concentration of condos in an area. Additionally, class codes can be used to organize based off land function, into residential, commercial, industrial, and other. Lastly, to account for square footage, the value by the square foot will be taken, so the value of the land can be measured without being dependent on an individual's ownership.
+
+```{r condo id prop groups}
+parcels_clean <- parcels_clean %>%
+  mutate( # New column
+    is_condo_lu = LUCode %in% condo_codes,  # Chooses only condo codes
+    property_group = factor(
+      case_when(
+        grepl("^R", ClassCode) ~ "Residential", # If ClassCode starts with R, assign Residential property_group
+        grepl("^C", ClassCode) ~ "Commercial", # Else, if ClassCode starts with C, assign Commercial property_group
+        grepl("^I", ClassCode) ~ "Industrial", # Else, if ClassCode starts with I, assign Industrial property_group
+        TRUE ~ "Ag/Other" # Else, assign Ag/Other property_group
+      ),
+      levels = c("Residential", "Commercial", "Industrial", "Ag/Other") # When an output involves property class, this will be the order.
+    ),
+    land_value_by_sq_ft = LandAppr / square_feet, # Value of, on average, 1 square foot
+    impr_value_by_sq_ft = ImprAppr / square_feet,
+    tot_value_by_sq_ft  = TotAppr / square_feet
+  )
+
+
+```
+
+## 2.b. Median and Inequality Values
+
+The median will be taken from several variables, so out of the list of values, one value is pulled that isn't as directly impacted from outliers than the mean. Additionally, [the Gini coefficient](https://ourworldindata.org/what-is-the-gini-coefficient), the measurement of inequality based off the Lorenz curve, will be utilized to see if inequality in land value, property value, improvement value, and those values over square footage is related to any other variables. DescTools uses $Gini = \frac{2 \sum_{i=1}^{n} i x_i}{n \sum_{i=1}^{n} x_i} - \frac{n + 1}{n}$ as [its formula](https://rdrr.io/cran/DescTools/man/Gini.html) for its Gini function, which will be used to calculate the Gini coefficient for these variables.
+
+```{r parcel-summary}
+summarise_parcel_metrics <- function(parcel_file) { # Function that outputs the following variables with a parcel database
+  parcel_file %>%
+    summarise(
+      Parcels = n(),
+      `Median Land` = median(LandAppr),
+      `Median Impr` = median(ImprAppr),
+      `Median Total` = median(TotAppr),
+      `Median Sq Ft` = median(square_feet),
+      `Median Land/sqft` = median(land_value_by_sq_ft),
+      `Median Impr/sqft` = median(impr_value_by_sq_ft),
+      `Median Total/sqft` = median(tot_value_by_sq_ft),
+      `Land Gini` = Gini(LandAppr),
+      `Land/sqft Gini` = Gini(land_value_by_sq_ft),
+      `Impr Gini` = Gini(ImprAppr),
+      `Impr/sqft Gini` = Gini(impr_value_by_sq_ft),
+      `Total Gini` = Gini(TotAppr),
+      `Total/sqft Gini` = Gini(tot_value_by_sq_ft),
+      .groups = "drop"
+    )
+}
+
+parcel_summary <- parcels_clean %>%
+  summarise_parcel_metrics() %>%
+  mutate(Group = "All Atlanta Parcels", .before = 1) # Applies function to all parcels
+
+parcel_by_county <- parcels_clean %>%
+  group_by(county) %>%
+  summarise_parcel_metrics() %>% # Applies function to Fulton and DeKalb separately
+  rename(Group = county) # Label Fulton and DeKalb
+
+bind_rows(parcel_summary,
+          parcel_by_county) %>% # Combines grouped and ungrouped data
+  mutate(across(starts_with("Median"), # Rounds all medians 2 decimal places
+                ~ round(.x, 2)),
+         across(ends_with("Gini"), # Rounds all Ginis 3 decimal places
+                ~ round(.x, 3))) %>%
+  kable(format.args = list(big.mark = ","), 
+        caption = "Parcel-Level Summary Statistics and Metro-Wide Ginis") 
+```
+
+## 2.c. Tract-Level Aggregation and Log Values
+
+Now the medians, percentages, Ginis, and counts can be added as variable for each tract. Each of the tracts will have this all recorded for each of their parcel. Each of these new variables are designed in a way that a relationship can be seen between them and other variables. The reason some of the tract based variables are being converted to logs is because these variables' values' distribution is skewed, making statistical inference hard, so the logs makes this distribution more even. The natural log(1 + variable) variables are created because the output of log(0) is undetermined, but there is still value in measuring the log with a better and more normal distribution. Additionally, percentages will be used, as raw values controls for population in each tract, reducing issues of multicollinearity. 
+
+```{r tract-merge}
+# Aggregate individual parcel records up to the Census Tract level
+tract_stats <- parcels_clean %>%
+  group_by(TractID) %>%
+  summarise(
+    n_parcels = n(),                                                
+    pct_condo = mean(is_condo_lu, na.rm = TRUE),                    # Percent of parcels that are condos 
+    pct_commercial = mean(property_group == "Commercial", na.rm = TRUE), 
+    med_land_value = median(LandAppr),                              # Tract median land value
+    med_land_per_sqft = median(land_value_by_sq_ft),                # Tract median land per square foot
+    land_gini = Gini(LandAppr),                                     # Tract land value Gini coefficient
+    med_impr_value = median(ImprAppr),                               
+    med_impr_per_sqft = median(impr_value_by_sq_ft),                
+    land_improvements_gini = Gini(ImprAppr),                        
+    med_total_value = median(TotAppr),                              
+    med_total_per_sqft = median(tot_value_by_sq_ft),               
+    total_value_gini = Gini(TotAppr),                               
+    land_per_sq_ft_gini = Gini(land_value_by_sq_ft),                
+    land_improvements_per_sq_ft_gini = Gini(impr_value_by_sq_ft),   # Tract improvement per square foot Gini
+    total_value_per_sq_ft_gini = Gini(tot_value_by_sq_ft),          # Tract total per square foot Gini
+    .groups = "drop"                                              
+  ) %>%
+  # Keep only tracts with at least 30 parcels to keep statistical reliability
+  filter(n_parcels >= 30)
+
+tract_df <- census_raw %>%
+  inner_join(tract_stats, by = c("ID" = "TractID")) %>% # Keeps only tracts that appear in the Census and parcel summary tables
+  filter(TOTPOP_CY > 0, TOTHH_CY > 0, TOTHU_CY > 0) %>%  # Tracts have a population, number of households, and housing units all above zero 
+  mutate(
+    income_gini = GINI_CY / 100, 
+    log_medhinc = log(MEDHINC_CY), # log(median household income)
+    log_popdens = log1p(POPDENS_CY), # log(1 + population density safely)
+    log_dpopdens = log1p(DPOPDENSCY), # log(1 + daytime population density)
+    pct_renter = RENTER_CY / TOTHU_CY,  # % housing units with renters
+    pct_vacant = VACANT_CY / TOTHU_CY,    # % vacant housing units
+    pct_bach_plus = (BACHDEG_CY + GRADDEG_CY) / EDUCBASECY,# % adults with a bachelor's or graduate degree
+    pct_black = NHSPBLK_CY / RACEBASECY,                   # % non-Hispanic Black residents
+    pct_white = NHSPWHT_CY / RACEBASECY,                   
+    pct_hisp = HISPPOP_CY / RACEBASECY,                    # % Hispanic/Latino residents
+    pct_asian = NHSPASN_CY / RACEBASECY,                  
+    log_med_land_value = log(med_land_value),              # natural logs of the median values
+    log_med_land_per_sqft = log(med_land_per_sqft), 
+    log_med_impr_value = log(med_impr_value),     
+    log_med_impr_per_sqft = log(med_impr_per_sqft), 
+    log_med_total_value = log(med_total_value),           
+    log_med_total_per_sqft = log(med_total_per_sqft)     
+  )
+
+# Count of how many valid merged tracts are in Fulton and DeKalb counties
+cat("Valid merged census tracts:", 
+    nrow(tract_df),
+    "(",
+    sum(tract_df$COUNTY_NAME == "Fulton County"),
+    "Fulton,",
+    sum(tract_df$COUNTY_NAME == "DeKalb County"), 
+    "DeKalb )\n")
+```
+
+# 3. Multicollinearity Diagnosis & Predictor Selection
+
+Before any linear relationships can be analyzed, [multicollinearity](https://www.ibm.com/think/topics/multicollinearity) between variables must be assessed to prevent an over-inflated variance leading to an over-inflated standard error and widened confidence interval that creates false negatives. In this section, there will be a Predictor-Predictor matrix that visualizes the correlation between each variable. There's also a table of the highest correlations between predictors if the matrix is too overwhelming and hard to interpret. 
+
+The Predictor-Predictor matrix was created with the variables that were prepared and will be analyzed throughout the rest of this document. The `cor()` function will be used instead of `lm()` because `lm()` would produce a multiple linear regression model. The matrix is build by going into the tract level values of two of the listed variables below, filtering any `NA` values under any variable, then the [correlation](https://tidystat.com/latex-formula-cheatsheet/) ($r_{xy}=\frac{\sum_{i=1}^{n}((x_i-\bar{x})(y_i-\bar{y}))}{\sqrt{\sum_{i=1}^{n}(x_i-\bar{x})^2}\sqrt{\sum_{i=1}^{n}(y_i-\bar{y})^2}}$) is observed. This process is repeated for every pair possible in `candidate_preds`.
+
+```{r predictor-predictor matrix, fig.height=6}
+candidate_preds <- c(
+  "income_gini",
+  "log_medhinc",
+  "WLTHINDXCY",
+  "SEI_CY",
+  "HAI_CY",
+  "pct_bach_plus",
+  "pct_white",
+  "pct_black",
+  "pct_asian",
+  "pct_hisp",
+  "log_popdens",
+  "log_dpopdens",
+  "pct_renter",
+  "pct_vacant",
+  "UNEMPRT_CY",
+  "MEDAGE_CY",
+  "DIVINDX_CY",
+  "POPGRW20CY",
+  "pct_condo",
+  "pct_commercial"
+)
+
+p_cor <- cor(tract_df[, candidate_preds],
+             use = "pairwise.complete.obs")
+p_cor_long <- as.data.frame(as.table(p_cor)) %>%
+  rename(r = Freq)
+
+ggplot(p_cor_long, aes(Var1,
+                       Var2,
+                       fill = r)) +
+  geom_tile(color = "white") +
+  geom_text(aes(
+    label = sprintf("%.2f", r)),
+    size = 2.5) +
+  scale_fill_gradient2(low = "darkred",
+                       mid = "white",
+                       high = "lightblue4",
+                       midpoint = 0,
+                       limits = c(-1, 1)) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45,
+                                   hjust = 1),
+        axis.title = element_blank()) +
+  labs(title = paste0(
+    "Predictor-Predictor Correlation Matrix (n = 200 Census Tracts)"),
+       subtitle = "Strong collinearity among SES/income/race indicators and density/condo share")
+
+
+```
+
+The table visualizes the top most prevalent cases of multicollinearity. Many of these variable pairs will show up in the Variance Inflation Factor table. This table was created by taking the data from the matrix, removing the variable pairs that are the same variables, removing pairs with a low correlation ($-0.7<r_{low}<0.7$), naming each pair with a dash in the middle, and listing based off the highest absolute value of r. This is applied to make a bar chart with these pairs.
+
+```{r highly correlated predictors, fig.height=6}
+high_cor_pairs <- as.data.frame(as.table(p_cor)) %>%
+  filter(as.character(Var1) < as.character(Var2)) %>%
+  rename(r = Freq) %>%
+  filter(abs(r) >= 0.70) %>%
+  mutate(pair = paste(
+    Var1,"-", Var2)) %>%
+  arrange(abs(r))
+
+ggplot(high_cor_pairs, aes(x = reorder(pair, abs(r)),
+                           y = r,
+                           fill = r > 0)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c("TRUE" = "lightblue4", "FALSE" = "darkred"),
+                    labels = c("Negative", "Positive"),
+                    name = "Direction") +
+  theme_minimal() +
+  labs(
+    title = "Strongest Predictor-Predictor Correlations (|r| >= 0.60)",
+    x = NULL,
+    y = "Pearson Correlation (r)"
+  )
+```
+
+The [Variance Inflation Factor](https://www.investopedia.com/terms/v/variance-inflation-factor.asp) ($\text{VIF}_j = \frac{1}{1 - R_j^2}$) measures the impact of multicollinearity on variance. A higher VIF means a more attention of the relationship to a pair of variables needs to be applied and a potential removal is needed. When VIF > 5, the data will be looked at closer, and when VIF > 10, action will likely need to happen for a measurable model.
+
+This process on looking into the VIF of the variables is creating an unrestricted auxiliary model, labelled `full_mod`. This model displays the VIF of all 20 predictor variables. Many of these variable have a very high VIF values, so a restricted model can be made with many of these variables removed for a more observable model. This is the `core_rhs` model, and this is what will be used for the multiple linear regression models. 
+
+```{r vif-comparison}
+# Full unpruned model with all 20 candidate predictors
+cand_preds_mod_input <- reformulate(candidate_preds, response = "log_med_land_per_sqft")
+full_mod <- lm(cand_preds_mod_input, data = tract_df)
+
+# Pruned core model
+drop_vars <- c(
+  "income_gini",
+  "WLTHINDXCY",
+  "SEI_CY",
+  "HAI_CY",
+  "pct_bach_plus",
+  "pct_white",
+  "pct_black",
+  "pct_asian",
+  "pct_hisp",
+  "log_dpopdens",
+  "POPGRW20CY"
+)
+pruned_core_inputs <- update(
+  cand_preds_mod_input,
+  . ~ . 
+  - income_gini 
+  - WLTHINDXCY 
+  - SEI_CY 
+  - HAI_CY 
+  - pct_bach_plus 
+  - pct_white 
+  - pct_black 
+  - pct_asian 
+  - pct_hisp 
+  - log_dpopdens 
+  - POPGRW20CY
+)
+pruned_core <- lm(pruned_core_inputs, data = tract_df)
+core_rhs <- paste(attr(terms(pruned_core_inputs), "term.labels"), collapse = " + ")
+
+# Parallel spec swaps log_medhinc for income_gini (since r = -0.887 between them)
+gini_rhs <- sub("log_medhinc",
+                "income_gini",
+                core_rhs,
+                fixed = TRUE)
+pruned_gini <- lm(as.formula(paste("land_gini ~", 
+                                   gini_rhs)),
+                  data = tract_df)
+vif_tbl <- bind_rows(
+  tibble(Model = "Full Candidate Spec", Variable = names(vif(full_mod)), VIF = round(vif(full_mod), 2)),
+  tibble(Model = "Pruned Core Spec (Income)", Variable = names(vif(pruned_core)), VIF = round(vif(pruned_core), 2)),
+  tibble(Model = "Parallel Spec (Income Gini)", Variable = names(vif(pruned_gini)), VIF = round(vif(pruned_gini), 2))
+) %>%
+  pivot_wider(names_from = Model, values_from = VIF) %>%
+  arrange(desc(`Full Candidate Spec`)) %>%
+  kable(caption = "VIF Comparison Across Models") %>%
+  style_tbl()
+vif_tbl
+```
+
+# 4. Tract-Level Multiple Linear Regression Analysis
+
+This document's purpose to analyze tract-level outcomes for median dollar value, median `$/sq ft`, and the Gini coefficient for land, land improvements, and total property value is finally happening. The model being used in this multiple linear regression analysis the low-VIF `core_rhs` set up from the VIF analysis. Because dollar values are positively skewed, they and the dollar per square foot values will be modeled on the natural log scale, and Gini indices will be modeled from 0 to 1.
+
+## 4.1 MLR Coefficient Heat-Map (Based on `core_rhs` Predictors)
+
+This heat map is made to display how the nine outcomes measured are impacted affected by the predictors (or vice-versa) where the dependent variables are these nine outcomes and the independent variables are the `core_rhs` variables. Coefficients and other values will be calculated through [Ordinary Least Squares regression](https://www.coursera.org/articles/ols-regression) ($\hat{\beta}_j = \frac{\sum_{i=1}^{n} \tilde{x}_{ij} y_i}{\sum_{i=1}^{n} \tilde{x}_{ij}^2}$). This is a heat-map of each coefficient ($\hat{\beta}_j$) of the independent variable on one of the nine dependent variables, with the intercept ($\hat{\beta}_0$) filtered out.
+
+
+```{r tract-mlr-heatmap, fig.height=5.5}
+tract_model_outcomes <- c(
+  "log_med_land_value",
+  "log_med_land_per_sqft",
+  "land_gini",
+  "log_med_impr_value",
+  "log_med_impr_per_sqft",
+  "land_improvements_gini",
+  "log_med_total_value",
+  "log_med_total_per_sqft",
+  "total_value_gini"
+)
+
+lhs_all <- paste0("c(", paste(tract_model_outcomes,
+                              collapse = ", "), ")")
+core_mods <- feols(as.formula(paste(lhs_all,
+                                    "~",
+                                    core_rhs)),
+                   data = tract_df)
+
+core_results <- map_dfr(core_mods,
+                        tidy,
+                        .id = "outcome") %>%
+  filter(term != "(Intercept)") %>%
+  mutate(
+    outcome = sub("^lhs: ",
+                  "",
+                  outcome),
+    sig = case_when(p.value < 0.001 ~ "***",
+                    p.value < 0.01 ~ "**",
+                    p.value < 0.05 ~ "*",
+                    TRUE ~ "")
+  )
+
+core_preds <- attr(terms(pruned_core_inputs), "term.labels")
+x_sds_core <- sapply(tract_df[, core_preds], sd, na.rm = TRUE)
+y_sds_all  <- sapply(tract_df[, tract_model_outcomes], sd, na.rm = TRUE)
+
+core_results %>%
+  mutate(
+    std_est = estimate * x_sds_core[term] / y_sds_all[outcome],
+    outcome = factor(outcome, levels = tract_model_outcomes)
+  ) %>%
+  ggplot(aes(x = outcome,
+             y = term,
+             fill = std_est)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f%s", estimate, sig)), size = 2.8) +
+  scale_fill_gradient2(low = "darkred", mid = "white", high = "lightblue4", midpoint = 0, name = "Std. Beta") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1), axis.title = element_blank()) +
+  labs(
+    title = "Core MLR Coefficients Across All 9 Tract Outcomes",
+    subtitle = "Tile text shows raw slope (estimate) with significance (* p<0.05, ** p<0.01, *** p<0.001); color shows standardized beta"
+  )
+```
+
+## 4.2 Filtering Out Statistically Insignificant Variables
+
+Each `core_rhs` predictor variable will be evaluated using t-tests across all nine predicted variables and a partial F-test with the `anova()` function comparing the full `core_rhs` model against a reduced model that removes predictors rarely reaching significance like `UNEMPRT_CY`, `MEDAGE_CY`, and `DIVINDX_CY`. 
+
+To display this process, the table documents each predictor's significance, strongest $t$ value, lowest $p$ value, and whether it stays.
+
+```{r filter-insignificant}
+# Summarize t-test significance for each predictor across all 9 outcomes
+pred_screening_tbl <- core_results %>%
+  group_by(term) %>%
+  summarise(
+    sig_outcomes = sum(p.value < 0.05),
+    max_abs_t    = round(max(abs(statistic)), 2),
+    min_p_val    = signif(min(p.value), 3),
+    avg_abs_est  = round(mean(abs(estimate)), 3),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Decision = ifelse(sig_outcomes >= 3,
+                      "Keep",
+                      "Drop")
+  ) %>%
+  arrange(desc(sig_outcomes), desc(max_abs_t))
+
+kable(pred_screening_tbl,
+      col.names = c("Predictor",
+                    "Sig. Outcomes (of 9)",
+                    "Max abs(t)",
+                    "Min p-value",
+                    "Mean abs(Estimate)",
+                    "Decision"),
+      caption = "Predictor Screening Across All 9 Tract Outcomes (t-test Summary)") %>%
+  style_tbl()
+
+# Partial F-test comparing full core_rhs vs. reduced model (dropping predictors with < 3 significant outcomes)
+kept_preds <- pred_screening_tbl %>% filter(Decision == "Keep") %>% pull(term)
+reduced_rhs <- paste(kept_preds, collapse = " + ")
+
+f_test_tbl <- map_dfr(tract_model_outcomes, function(y) {
+  m_full <- lm(as.formula(paste(y, "~", core_rhs)), data = tract_df)
+  m_red  <- lm(as.formula(paste(y, "~", reduced_rhs)), data = tract_df)
+  comp   <- anova(m_red, m_full)
+  tibble(
+    Outcome     = y,
+    `Full R2`   = round(summary(m_full)$r.squared, 3),
+    `Reduced R2`= round(summary(m_red)$r.squared, 3),
+    `F-stat`    = round(comp$F[2], 3),
+    `p-value`   = signif(comp$`Pr(>F)`[2], 3)
+  )
+})
+
+kable(f_test_tbl,
+      caption = "Partial F-Test: Full 9-Predictor Model and Reduced Model") %>%
+  style_tbl()
+```
+
+After filtering out the weak predictors and masking out non-significant cells ($p \ge 0.05$), the remaining MLR heat-map highlights only the statistically significant relationships. 
+
+Because predictors like `pct_vacant` (`0–0.25`) and `log_medhinc` (`9–12`) use different numerical scales, and thus, display different values at similar significances, the tiles are colored based on standardized coefficients ($\hat{\beta}\cdot\text{SD}(X)/\text{SD}(Y)$) while the text displays the unstandardized slope and significance stars.
+
+```{r filtered-mlr-heatmap, fig.height=5}
+filtered_mods <- feols(as.formula(paste(lhs_all, "~", reduced_rhs)), data = tract_df)
+
+filtered_results <- map_dfr(filtered_mods, tidy, .id = "outcome") %>%
+  filter(term != "(Intercept)") %>%
+  mutate(
+    outcome = sub("^lhs: ", "", outcome),
+    sig = case_when(p.value < 0.001 ~ "***", p.value < 0.01 ~ "**", p.value < 0.05 ~ "*", TRUE ~ "")
+  )
+
+x_sds_kept <- sapply(tract_df[, kept_preds], sd, na.rm = TRUE)
+
+filtered_results %>%
+  filter(p.value < 0.05) %>%
+  mutate(
+    std_est = estimate * x_sds_kept[term] / y_sds_all[outcome],
+    outcome = factor(outcome, levels = tract_model_outcomes)
+  ) %>%
+  ggplot(aes(x = outcome, y = term, fill = std_est)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f%s", estimate, sig)), size = 2.8) +
+  scale_fill_gradient2(low = "darkred", mid = "white", high = "lightblue4", midpoint = 0, name = "Std. Beta") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1), axis.title = element_blank()) +
+  labs(
+    title = "Filtered MLR Coefficients (Significant Predictors Only, p < 0.05)",
+    subtitle = "Tile text shows raw slope; color shows standardized beta (1-SD effect size)"
+  )
+```
+
+## 4.3 Partial-Residual Plots of Remaining Significant Relationships
+
+Unadjusted two-variable scatter plots ignore potential confounding predictors (denser tracts also have more renters and commercial parcels), thus, creating a false positive correlation between `log_popdens` and Gini in the unadjusted scatter plots. The partial residuals (from Frisch–Waugh–Lovell) in the scatter plots below are generated to be consistent with the partial MLR slopes in the filtered MLR heatmap. For both the dependent and the explanatory variable, performing a regression on all variables included in kept_preds, plotting their respective residuals have the same slope and sign as the MLR estimate.
+
+```{r tract-plots, fig.height=4.8}
+partial_resid_df <- function(y, x, all_preds, data) {
+  others <- setdiff(all_preds, x)
+  tibble(
+    x_resid = resid(lm(reformulate(others, response = x), data = data)),
+    y_resid = resid(lm(reformulate(others, response = y), data = data)),
+    log_popdens = data$log_popdens
+  )
+}
+
+ggplot(partial_resid_df("log_med_land_value", "pct_condo", kept_preds, tract_df),
+       aes(x = x_resid * 100, y = y_resid)) +
+  geom_point(alpha = 0.75, color = "lightblue4") +
+  geom_smooth(method = "lm", se = TRUE, color = "black", linewidth = 0.8) +
+  theme_minimal() +
+  labs(title = "Partial Relationship: Median Land Value vs. Condo Share",
+       x = "Condo Share (%) | Other Predictors",
+       y = "log(Median Land Value) | Other Predictors")
+
+ggplot(partial_resid_df("log_med_impr_per_sqft", "pct_commercial", kept_preds, tract_df),
+       aes(x = x_resid * 100, y = y_resid)) +
+  geom_point(alpha = 0.75, color = "lightblue4") +
+  geom_smooth(method = "lm", se = TRUE, color = "black", linewidth = 0.8) +
+  theme_minimal() +
+  labs(title = "Partial Relationship: Improvements Value per Sq Ft vs. Commercial Share",
+       x = "Commercial Share (%) | Other Predictors",
+       y = "log(Median Improvements $/Sq Ft) | Other Predictors")
+
+ggplot(partial_resid_df("log_med_land_per_sqft", "pct_vacant", kept_preds, tract_df),
+       aes(x = x_resid * 100, y = y_resid, color = log_popdens)) +
+  geom_point(alpha = 0.8) +
+  geom_smooth(method = "lm", se = TRUE, color = "black", linewidth = 0.8) +
+  scale_color_viridis_c(option = "plasma") +
+  theme_minimal() +
+  labs(title = "Partial Relationship: Land Value per Sq Ft vs. Vacant Share & Density",
+       x = "Vacant Share (%) | Other Predictors",
+       y = "log(Median Land $/Sq Ft) | Other Predictors",
+       color = "log(Pop Dens)")
+```
+The following displays the relationship between land Gini and commercial share, population density, and renter share.
+
+```{r gini-correlation-plots, fig.height=7}
+gini_outcomes <- c("land_gini", "land_improvements_gini", "total_value_gini")
+gini_preds    <- c("log_popdens", "pct_renter", "pct_commercial")
+
+expand_grid(gini = gini_outcomes, pred = gini_preds) %>%
+  pmap_dfr(function(gini, pred) {
+    partial_resid_df(gini, pred, kept_preds, tract_df) %>%
+      mutate(
+        x_plot = if (pred %in% c("pct_renter", "pct_commercial")) x_resid * 100 else x_resid,
+        gini_type = case_when(
+          gini == "land_gini" ~ "Land Gini",
+          gini == "land_improvements_gini" ~ "Improvements Gini",
+          gini == "total_value_gini" ~ "Total Value Gini"
+        ),
+        predictor = case_when(
+          pred == "log_popdens" ~ "log(Pop Density) | Others",
+          pred == "pct_renter" ~ "Renter Share (%) | Others",
+          pred == "pct_commercial" ~ "Commercial Share (%) | Others"
+        )
+      )
+  }) %>%
+  ggplot(aes(x = x_plot, y = y_resid)) +
+  geom_point(alpha = 0.65, size = 1.6, color = "lightblue4") +
+  geom_smooth(method = "lm", se = TRUE, color = "black", linewidth = 0.7) +
+  facet_grid(gini_type ~ predictor, scales = "free_x") +
+  theme_minimal() +
+  labs(title = "Partial Relationships: Parcel Ginis vs. Density, Renter Share, and Commercial Share",
+       x = NULL,
+       y = "Gini Residual | Other Predictors")
+```
+
+
+
+# 5. Key Findings
+
+Median household income is the strongest independent variable of property, land, and land improvements values on the tract-level and is positively associated with those values by the square foot. Condo share and population density drive value per square foot across all values, while higher condo share lowers median parcel land value because condo units split underlying lot value among different units. Parcel-level land inequality rises with renter share, condo share, commercial share, and vacancy rate. Meanwhile, inequality decreased with a rise in density. Value per square foot also correlated with an increase in vacancy. 
+Severe multicollinearity between socioeconomic indicators, education metrics, and demographic measures (e.g., log_medhinc and income_gini with $r = -0.887$) resulted in inflated variance in the 20-predictor model. After reducing variance-inflation factor variables that were redundant, as well as eliminating statistically insignificant predictors, we determined that six predictor variables explained most of the structural variance of property values in Atlanta's census tracts and their relationship to the estate inequality at that level.
+
+# 6. Conclusion
+
+Real estate valuations and parcel inequality in Atlanta's Fulton and DeKalb County census tracts are shaped by different and sometimes contrary structural trends. While neighborhood income is the primary determinant of land value, improvements and total property value, urban density and concentration of condominiums increase per square foot valuation, though ownership of condominiums leads to a division of total lot value per unit. Moreover, parcel estate inequality is not solely a result of urban density; once we account for tract characteristics, we find that higher density corresponds to lower inequality whereas wider disparities exist when different types of tenure and land use are present (i.e., tenant-occupied units, condos, commercial parcels, and vacant).
+
+
+# 7. Bibliography
+Note: AI was partially used to assist in the research behind, ideation, and creation of this document. However, to ensure demonstration of understanding, documentation was human made.
+
+1. **Coursera.** *Ordinary Least Squares (OLS) Regression.* <https://www.coursera.org/articles/ols-regression>
+2. **DescTools (R Package Documentation).** *Gini: Gini Coefficient.* <https://rdrr.io/cran/DescTools/man/Gini.html>
+3. **Geocodio.** *A Complete Guide to FIPS Codes.* <https://www.geocod.io/complete-guide-to-fips-codes>
+4. **GIS StackExchange.** *Calculating longitude length in miles (WGS84 ellipsoid formulas).* <https://gis.stackexchange.com/questions/142326/calculating-longitude-length-in-miles>
+5. **IBM Think.** *What is Multicollinearity?* <https://www.ibm.com/think/topics/multicollinearity>
+6. **Investopedia.** *Variance Inflation Factor (VIF).* <https://www.investopedia.com/terms/v/variance-inflation-factor.asp>
+7. **McCarthy, Brendan.** *Data for Code Through 2026 (Fulton County, DeKalb County, and Atlanta Census Tract Datasets).* GitHub Repository. <https://github.com/brendantmccarthy/data-for-code-through-2026>
+8. **National Institute of Standards and Technology (NIST).** *U.S. Survey Foot.* <https://www.nist.gov/pml/us-surveyfoot>
+9. **Our World in Data.** *What is the Gini coefficient?* <https://ourworldindata.org/what-is-the-gini-coefficient>
+10. **TidyStat.** *LaTeX Formula Cheatsheet.* <https://tidystat.com/latex-formula-cheatsheet/>
